@@ -182,7 +182,6 @@ const CGFloat VLCVolumeDefault = 1.;
 - (void)voutListUpdated;
 
 /* video */
-- (void)fullscreenChanged:(BOOL)isFullscreen;
 - (void)wallpaperModeChanged:(BOOL)wallpaperModeValue;
 
 /* audio */

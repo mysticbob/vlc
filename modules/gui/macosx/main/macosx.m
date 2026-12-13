@@ -84,7 +84,9 @@ int  WindowOpen   (vlc_window_t *);
                                   "keyboards.")
 
 #define NATIVE_FULLSCREEN_MODE_ON_LION_TEXT N_("Use the native fullscreen mode")
-#define NATIVE_FULLSCREEN_MODE_ON_LION_LONGTEXT N_("By default, VLC uses the fullscreen mode known from previous Mac OS X releases. It can also use the native fullscreen mode on Mac OS X 10.7 and later.")
+#define NATIVE_FULLSCREEN_MODE_ON_LION_LONGTEXT N_("By default, fullscreen video opens in its own macOS Space. " \
+                                                 "Turning this off uses the borderless fullscreen mode on the current desktop, " \
+                                                 "which can pick a display and black out other displays.")
 
 #define KEEPSIZE_TEXT N_("Resize interface to the native video size")
 #define KEEPSIZE_LONGTEXT N_("You have two choices:\n" \

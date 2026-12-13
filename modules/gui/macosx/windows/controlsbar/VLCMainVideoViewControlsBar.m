@@ -151,12 +151,59 @@
     [self update];
 }
 
+- (BOOL)hidesFullscreenButtonInNativeMode
+{
+    return NO;
+}
+
 - (void)update
 {
     [super update];
     [self updateFloatOnTopButton];
     [self updatePlaybackRateButton];
     [self updateLyricsButton:nil];
+}
+
+- (vout_thread_t *)windowVoutThread
+{
+    NSWindow * const window = self.fullscreenButton.window;
+    if ([window isKindOfClass:VLCVideoWindowCommon.class]) {
+        return [(VLCVideoWindowCommon *)window voutThread];
+    }
+
+    // Legacy fullscreen reparents the video view (and this controls bar) into
+    // a helper window. Find the original video window by its owning controls bar.
+    for (VLCVideoWindowCommon * const videoWindow in VLCMain.sharedInstance.voutProvider.voutWindows.allValues) {
+        if (videoWindow.videoViewController.controlsBar == self) {
+            return [videoWindow voutThread];
+        }
+    }
+
+    return NULL;
+}
+
+- (IBAction)fullscreen:(id)sender
+{
+    vout_thread_t * const voutThread = [self windowVoutThread];
+    if (voutThread == NULL) {
+        [super fullscreen:sender];
+        return;
+    }
+
+    var_ToggleBool(voutThread, "fullscreen");
+    vout_Release(voutThread);
+}
+
+- (BOOL)fullscreenButtonState
+{
+    vout_thread_t * const voutThread = [self windowVoutThread];
+    if (voutThread == NULL) {
+        return [super fullscreenButtonState];
+    }
+
+    const BOOL isFullscreen = var_GetBool(voutThread, "fullscreen");
+    vout_Release(voutThread);
+    return isFullscreen;
 }
 
 - (void)floatOnTopChanged:(NSNotification *)notification
@@ -185,36 +232,23 @@
     }
 }
 
-- (vout_thread_t *)windowVoutThread
-{
-    NSWindow * const window = self.floatOnTopButton.window;
-    if ([window isKindOfClass:VLCVideoWindowCommon.class]) {
-        vout_thread_t * const p_vout =
-            ((VLCVideoWindowCommon *)window).videoViewController.voutView.voutThread;
-        if (p_vout) return p_vout;
-    }
-    return _playerController.mainVideoOutputThread;
-}
-
 - (void)updateFloatOnTopButton
 {
     vout_thread_t * const voutThread = [self windowVoutThread];
-    if (voutThread == NULL) {
-        return;
+    BOOL enabled = NO;
+    BOOL floating = NO;
+    if (voutThread != NULL) {
+        floating = var_GetBool(voutThread, "video-on-top");
+        enabled = !var_GetBool(voutThread, "fullscreen");
+        vout_Release(voutThread);
     }
 
-    const bool floatOnTopEnabled = var_GetBool(voutThread, "video-on-top");
-    vout_Release(voutThread);
-
-    const BOOL isFullscreen = _playerController.fullscreen;
-    self.floatOnTopButton.enabled = !isFullscreen;
+    self.floatOnTopButton.enabled = enabled;
 
     if (@available(macOS 26.0, *)) {
-        self.floatOnTopButton.bezelColor =
-            (floatOnTopEnabled && !isFullscreen) ? NSColor.controlAccentColor : nil;
+        self.floatOnTopButton.bezelColor = floating && enabled ? NSColor.controlAccentColor : nil;
     } else if (@available(macOS 10.14, *)) {
-        self.floatOnTopButton.contentTintColor =
-            (floatOnTopEnabled && !isFullscreen) ? NSColor.controlAccentColor : nil;
+        self.floatOnTopButton.contentTintColor = floating && enabled ? NSColor.controlAccentColor : nil;
     }
 }
 

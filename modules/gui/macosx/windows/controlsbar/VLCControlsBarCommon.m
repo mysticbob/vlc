@@ -152,9 +152,6 @@
     self.timeSlider.accessibilityLabel = _NS("Playback position");
     self.timeSlider.accessibilityTitle = _NS("Position");
 
-    self.fullscreenButton.toolTip = _NS("Enter fullscreen");
-    self.fullscreenButton.accessibilityLabel = self.fullscreenButton.toolTip;
-
     if (@available(macOS 11.0, *)) {
         if (@available(macOS 26.0, *)) {
             _playImage = [NSImage imageWithSystemSymbolName:@"play.fill" accessibilityDescription:_NS("Play")];
@@ -249,7 +246,7 @@
     self.trailingTimeField.accessibilityLabel = _NS("Playback time");
 
     // remove fullscreen button for lion fullscreen
-    if (_nativeFullscreenMode) {
+    if (_nativeFullscreenMode && [self hidesFullscreenButtonInNativeMode]) {
         self.fullscreenButtonWidthConstraint.constant = 0;
         self.fullscreenButton.hidden = YES;
     }
@@ -292,6 +289,11 @@
 - (void)dealloc
 {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (BOOL)hidesFullscreenButtonInNativeMode
+{
+    return YES;
 }
 
 - (void)bottomBarViewFrameChanged:(NSNotification *)notification
@@ -471,6 +473,7 @@
     [self updatePlaybackControls:nil];
     [self updateCurrentItemDisplayControls:nil];
     [self playerStateUpdated:nil];
+    [self fullscreenStateUpdated:nil];
 }
 
 - (void)updateTimeSlider:(NSNotification *)aNotification
@@ -597,9 +600,18 @@
 
 - (void)fullscreenStateUpdated:(NSNotification *)aNotification
 {
-    if (!self.nativeFullscreenMode) {
-        [self.fullscreenButton setState:_playerController.fullscreen];
-    }
+    const BOOL isFullscreen = [self fullscreenButtonState];
+    [self.fullscreenButton setState:isFullscreen];
+
+    NSString * const title = isFullscreen ? _NS("Exit fullscreen") : _NS("Enter fullscreen");
+    self.fullscreenButton.toolTip = title;
+    self.fullscreenButton.accessibilityLabel = title;
+    self.fullscreenButton.accessibilityTitle = title;
+}
+
+- (BOOL)fullscreenButtonState
+{
+    return _playerController.fullscreen;
 }
 
 @end

@@ -188,15 +188,6 @@ NSString * const VLCUseClassicVideoPlayerLayoutKey = @"VLCUseClassicVideoPlayerL
     self.fakeTitleBar.material = NSVisualEffectMaterialTitlebar;
     self.fakeTitleBar.cornerRadius = 0;
 
-    BOOL floatOnTopActive = NO;
-    VLCVideoWindowCommon * const window = (VLCVideoWindowCommon *)self.view.window;
-    vout_thread_t * const p_vout = window.videoViewController.voutView.voutThread;
-    if (p_vout) {
-        floatOnTopActive = var_GetBool(p_vout, "video-on-top");
-        vout_Release(p_vout);
-    }
-    self.floatOnTopIndicatorImageView.hidden = !floatOnTopActive;
-
     _autohideControls = YES;
 
     [self setDisplayLibraryControls:NO];
@@ -222,8 +213,7 @@ NSString * const VLCUseClassicVideoPlayerLayoutKey = @"VLCUseClassicVideoPlayerL
     _playQueueButtonBottomConstraint.active = NO;
 
     [self setupAudioDecorativeView];
-    [self.controlsBar update];
-    [self updateFloatOnTopIndicator];
+    [self updateVideoOutputControls];
     [self updateLyricsInsets];
     
     // For classic layout, create constraint for video view to fill main view when controls are hidden
@@ -249,6 +239,12 @@ NSString * const VLCUseClassicVideoPlayerLayoutKey = @"VLCUseClassicVideoPlayerL
             [controlsBackgroundView applyConstraintsToFillSuperview];
         }
     }
+}
+
+- (void)updateVideoOutputControls
+{
+    [self.controlsBar update];
+    [self updateFloatOnTopIndicator];
 }
 
 - (void)updateLyricsInsets
@@ -389,9 +385,8 @@ NSString * const VLCUseClassicVideoPlayerLayoutKey = @"VLCUseClassicVideoPlayerL
 {
     VLCVideoWindowCommon * const videoWindow = (VLCVideoWindowCommon *)notification.object;
     NSAssert(videoWindow != nil, @"Received video window should not be nil!");
-    VLCVideoWindowCommon * const selfVideoWindow = (VLCVideoWindowCommon *)self.view.window;
 
-    if (videoWindow != selfVideoWindow) {
+    if (videoWindow.videoViewController != self) {
         return;
     }
 
@@ -400,12 +395,17 @@ NSString * const VLCUseClassicVideoPlayerLayoutKey = @"VLCUseClassicVideoPlayerL
 
 - (void)updateFloatOnTopIndicator
 {
-    vout_thread_t * const voutThread = self.voutView.voutThread;
+    self.floatOnTopIndicatorImageView.hidden = YES;
+
+    VLCVideoWindowCommon * const window =
+        [VLCMain.sharedInstance.voutProvider videoWindowForVoutView:self.voutView];
+    vout_thread_t * const voutThread = [window voutThread];
     if (voutThread == NULL) {
         return;
     }
 
     const bool floatOnTopEnabled = var_GetBool(voutThread, "video-on-top");
+    vout_Release(voutThread);
     self.floatOnTopIndicatorImageView.hidden = !floatOnTopEnabled;
 }
 

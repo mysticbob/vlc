@@ -74,6 +74,8 @@
 @property (readonly) BOOL nativeFullscreenMode;
 
 - (CGFloat)height;
+- (BOOL)hidesFullscreenButtonInNativeMode;
+- (BOOL)fullscreenButtonState;
 
 - (IBAction)play:(id)sender;
 - (IBAction)bwd:(id)sender;

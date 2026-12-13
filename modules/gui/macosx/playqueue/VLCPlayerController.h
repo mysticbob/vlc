@@ -846,6 +846,9 @@ extern const CGFloat VLCVolumeDefault;
  */
 @property (readwrite, nonatomic) BOOL fullscreen;
 
+/** Reports a fullscreen state change without requesting one on the main vout. */
+- (void)fullscreenChanged:(BOOL)isFullscreen;
+
 /**
  * indicates whether we currently have an active video playback session
  */

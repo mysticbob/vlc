@@ -78,6 +78,7 @@ extern NSString * const VLCUseClassicVideoPlayerLayoutKey;
 
 - (void)showControls;
 - (void)hideControls;
+- (void)updateVideoOutputControls;
 - (nullable NSView *)acquireVideoView;
 - (void)returnVideoView:(NSView *)videoView;
 - (void)displayPlaybackEndView;

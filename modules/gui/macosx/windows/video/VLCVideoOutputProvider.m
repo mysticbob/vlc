@@ -182,8 +182,8 @@ static int WindowFloatOnTop(vlc_object_t *obj,
 {
     VLC_UNUSED(obj); VLC_UNUSED(psz_var); VLC_UNUSED(oldval);
     @autoreleasepool {
+        VLCVideoWindowCommon * const videoWindow = (__bridge VLCVideoWindowCommon *)p_data;
         dispatch_async(dispatch_get_main_queue(), ^{
-            VLCVideoWindowCommon * const videoWindow = (__bridge VLCVideoWindowCommon *)p_data;
             NSNotificationCenter * const notificationCenter = NSNotificationCenter.defaultCenter;
             NSDictionary<NSString *, NSNumber *> * const userInfo = @{
                 VLCWindowFloatOnTopEnabledNotificationKey: @(newval.b_bool)
@@ -200,11 +200,13 @@ static int WindowFloatOnTop(vlc_object_t *obj,
 {
     NSMutableDictionary *_voutWindows;
     VLCKeyboardBacklightControl *_keyboardBacklight;
+    BOOL _keyboardBacklightDimmedForNativeFullscreen;
 
     NSPoint _topLeftPoint;
 
     // save the status level if at least one video window is on status level
     NSUInteger _statusLevelWindowCounter;
+    NSMutableSet<VLCVideoWindowCommon *> *_statusLevelWindows;
     NSInteger _currentWindowLevel;
 
     BOOL b_mainWindowHasVideo;
@@ -221,6 +223,7 @@ static int WindowFloatOnTop(vlc_object_t *obj,
     if (self) {
         atomic_store(&b_intf_starting, true);
         _voutWindows = [[NSMutableDictionary alloc] init];
+        _statusLevelWindows = [[NSMutableSet alloc] init];
         _keyboardBacklight = [[VLCKeyboardBacklightControl alloc] init];
         _currentWindowLevel = NSNormalWindowLevel;
         _currentStatusWindowLevel = NSFloatingWindowLevel;
@@ -420,6 +423,9 @@ static int WindowFloatOnTop(vlc_object_t *obj,
     voutView.voutThread = p_vout;
     voutView.voutWindow = p_wnd;
     videoWindow.hasActiveVideo = YES;
+    if (videoWindow.isInNativeFullscreen)
+        [videoWindow synchronizeFullscreenState:YES];
+    [videoWindow.videoViewController updateVideoOutputControls];
     if (videoWindow.class == VLCLibraryWindow.class)
         [(VLCLibraryWindow *)videoWindow enableVideoPlaybackAppearance];
     _playerController.activeVideoPlayback = YES;
@@ -432,9 +438,12 @@ static int WindowFloatOnTop(vlc_object_t *obj,
     // TODO: find a cleaner way for "start in fullscreen"
     // Start in fs, because either prefs settings, or fullscreen button was pressed before
     /* detect the video-splitter and prevent starts in fullscreen if it is enabled */
-    char *psz_splitter = var_GetString(voutView.voutThread, "video-splitter");
+    vout_thread_t * const p_vout = voutView.voutThread;
+    char *psz_splitter = p_vout ? var_GetString(p_vout, "video-splitter") : NULL;
     BOOL b_have_splitter = psz_splitter != NULL && strcmp(psz_splitter, "none");
     free(psz_splitter);
+    if (p_vout)
+        vout_Release(p_vout);
 
     BOOL multipleVoutWindows = _voutWindows.count > 0;
     BOOL videoWallpaper = var_InheritBool(getIntf(), "video-wallpaper") && !multipleVoutWindows;
@@ -476,18 +485,10 @@ static int WindowFloatOnTop(vlc_object_t *obj,
         return;
     }
 
-    vlc_window_t * const p_wnd = (vlc_window_t *)key.pointerValue;
-    if (p_wnd) {
-        vout_thread_t * const p_vout = (vout_thread_t *)vlc_object_parent(p_wnd);
-        if (p_vout) {
-            var_DelCallback(p_vout, "video-on-top", WindowFloatOnTop, (__bridge void *)videoWindow);
-        } else {
-            msg_Warn(getIntf(),
-                     "Could not get p_vout to unregister WindowFloatOnTop callback for window %p",
-                     p_wnd);
-        }
-    } else {
-        msg_Warn(getIntf(), "Could not get p_wnd from key to unregister WindowFloatOnTop callback");
+    vout_thread_t * const p_vout = [videoWindow voutThread];
+    if (p_vout) {
+        var_DelCallback(p_vout, "video-on-top", WindowFloatOnTop, (__bridge void *)videoWindow);
+        vout_Release(p_vout);
     }
 
     [videoWindow.videoViewController.voutView releaseVoutThread];
@@ -495,6 +496,13 @@ static int WindowFloatOnTop(vlc_object_t *obj,
     // set active video to no BEFORE closing the window and exiting fullscreen
     // (avoid stopping playback due to NSWindowWillCloseNotification, preserving fullscreen state)
     videoWindow.hasActiveVideo = NO;
+    videoWindow.deferredFullscreenWindowLevel = nil;
+    if (!videoWindow.fullscreen && !videoWindow.inFullscreenTransition) {
+        [videoWindow applyCollectionBehaviorForFloatingOnTop:NO];
+        [videoWindow setWindowLevel:NSNormalWindowLevel];
+    }
+    [self releaseStatusLevelForFullscreenTransition:videoWindow];
+    [videoWindow.videoViewController updateVideoOutputControls];
 
     // do not close the window if we have the decorative view for audio visible
     // or if we have enabled end-of-playback screens.
@@ -543,9 +551,8 @@ static int WindowFloatOnTop(vlc_object_t *obj,
         // fullscreen was triggered without video
         if (b_native
             && videoWindow.class == VLCLibraryWindow.class
-            && videoWindow.fullscreen
             && videoWindow.windowShouldExitFullscreenWhenFinished) {
-            [videoWindow toggleFullScreen:self];
+            [videoWindow requestNativeFullscreenExitForPlaybackEnd];
         }
 
         if (videoWindow.class == VLCLibraryWindow.class) {
@@ -562,8 +569,10 @@ static int WindowFloatOnTop(vlc_object_t *obj,
     } completionHandler:nil];
 
     [_voutWindows removeObjectForKey:key];
+    [self updateKeyboardBacklightForNativeFullscreen];
     if (_voutWindows.count == 0) {
         _playerController.activeVideoPlayback = NO;
+        [_statusLevelWindows removeAllObjects];
         _statusLevelWindowCounter = 0;
     }
 
@@ -591,108 +600,132 @@ static int WindowFloatOnTop(vlc_object_t *obj,
 
 - (void)setWindowLevel:(NSInteger)i_level forWindow:(vlc_window_t *)p_wnd
 {
-    NSValue * const windowKey = [NSValue valueWithPointer:p_wnd];
-    VLCVideoWindowCommon * const o_window = [_voutWindows objectForKey:windowKey];
-    if (!o_window) {
+    VLCVideoWindowCommon * const videoWindow = _voutWindows[[NSValue valueWithPointer:p_wnd]];
+    if (!videoWindow) {
         msg_Err(getIntf(), "Cannot set level for nonexisting window");
         return;
     }
+    if (videoWindow.hasActiveVideo)
+        [self setWindowLevel:i_level forVideoWindow:videoWindow];
+}
 
-    // only set level for helper windows to normal if no status vout window exist anymore
-    if(i_level == NSStatusWindowLevel) {
-        _statusLevelWindowCounter++;
-        // window level need to stay on normal in fullscreen mode
-        if (!o_window.fullscreen && !o_window.inFullscreenTransition) {
-            [self updateWindowLevelForHelperWindows:i_level];
-
-            // make sure float on top can join all spaces, including full-screen ones
-            NSWindowCollectionBehavior behavior =
-                NSWindowCollectionBehaviorCanJoinAllSpaces |
-                NSWindowCollectionBehaviorIgnoresCycle |
-                NSWindowCollectionBehaviorTransient |
-                NSWindowCollectionBehaviorFullScreenAuxiliary;
-
-            if (@available(macOS 13.0, *)) {
-                behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
-            } else {
-                // Pre-Ventura: accessory policy is the only way to float over
-                // other apps' full-screen Spaces. Dock tile disappears as a
-                // side effect. #29250
-                NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
-            }
-            o_window.collectionBehavior = behavior;
-        }
-    } else {
-        if (_statusLevelWindowCounter > 0) {
-            _statusLevelWindowCounter--;
-        }
-        if (_statusLevelWindowCounter == 0) {
-            if (@available(macOS 13.0, *)) {
-                // NO-OP. Intentionally empty as negating @available is unsupported in ObjC
-            } else {
-                NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
-            }
-            [self updateWindowLevelForHelperWindows:i_level];
-        }
-        o_window.collectionBehavior = NSWindowCollectionBehaviorDefault;
+- (void)setWindowLevel:(NSInteger)i_level forVideoWindow:(VLCVideoWindowCommon *)videoWindow
+{
+    // Window level must stay normal in fullscreen and during Space transitions.
+    if (videoWindow.fullscreen || videoWindow.inFullscreenTransition) {
+        videoWindow.deferredFullscreenWindowLevel = @(i_level);
+        return;
     }
 
-    o_window.level = i_level;
+    const BOOL canSetWindowLevel = videoWindow.canSetWindowLevel;
+    const BOOL floating = canSetWindowLevel && i_level == NSStatusWindowLevel;
+    if (floating != [_statusLevelWindows containsObject:videoWindow]) {
+        if (floating) {
+            [_statusLevelWindows addObject:videoWindow];
+            _statusLevelWindowCounter++;
+        } else {
+            [_statusLevelWindows removeObject:videoWindow];
+            _statusLevelWindowCounter--;
+        }
+        [self updateStatusLevelForHelperWindows];
+    }
+
+    if (canSetWindowLevel) {
+        [videoWindow applyCollectionBehaviorForFloatingOnTop:floating];
+        [videoWindow setWindowLevel:i_level];
+    }
+}
+
+- (void)releaseStatusLevelForFullscreenTransition:(VLCVideoWindowCommon *)videoWindow
+{
+    if ([_statusLevelWindows containsObject:videoWindow]) {
+        [_statusLevelWindows removeObject:videoWindow];
+        _statusLevelWindowCounter--;
+    }
+    [self updateStatusLevelForHelperWindows];
+}
+
+- (void)updateStatusLevelForHelperWindows
+{
+    const BOOL hasFloatingWindows = _statusLevelWindowCounter > 0;
+    if (@available(macOS 13.0, *)) {
+        // Floating windows can join other apps' Spaces without changing app policy.
+    } else {
+        // On older macOS releases, floating over other apps' fullscreen Spaces
+        // requires accessory policy, which also hides the Dock tile. See #29250.
+        const NSApplicationActivationPolicy policy = hasFloatingWindows ?
+            NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular;
+        if (NSApp.activationPolicy != policy)
+            NSApp.activationPolicy = policy;
+    }
+    [self updateWindowLevelForHelperWindows:hasFloatingWindows ? NSStatusWindowLevel : NSNormalWindowLevel];
 }
 
 - (void)setFullscreen:(int)i_full forWindow:(vlc_window_t *)p_wnd withAnimation:(BOOL)b_animation
 {
     intf_thread_t *p_intf = getIntf();
-    BOOL b_nativeFullscreenMode = var_InheritBool(getIntf(), "macosx-nativefullscreenmode");
-    BOOL b_fullscreen = i_full != 0;
-
-    if (var_InheritBool(p_intf, "macosx-dim-keyboard")) {
-        [_keyboardBacklight switchLightsAsync:!b_fullscreen];
-    }
-
-    if (!p_intf || (!b_nativeFullscreenMode && !p_wnd))
+    if (!p_intf)
         return;
 
-    if (!_playerController.fullscreen != !b_fullscreen) {
-        _playerController.fullscreen = b_fullscreen;
-    }
-
-    VLCVideoWindowCommon *o_current_window = nil;
-    if (p_wnd) {
-        o_current_window = [_voutWindows objectForKey:[NSValue valueWithPointer:p_wnd]];
-    }
+    BOOL b_nativeFullscreenMode = var_InheritBool(p_intf, "macosx-nativefullscreenmode");
+    BOOL b_fullscreen = i_full != 0;
+    VLCVideoWindowCommon *videoWindow = p_wnd ? _voutWindows[[NSValue valueWithPointer:p_wnd]] : nil;
+    if (p_wnd && !videoWindow.hasActiveVideo)
+        return;
 
     if (b_nativeFullscreenMode) {
-        if(!o_current_window)
-            o_current_window = VLCMain.sharedInstance.libraryWindow ;
-        assert(o_current_window);
+        if (!videoWindow)
+            videoWindow = VLCMain.sharedInstance.libraryWindow;
+        [videoWindow requestNativeFullscreen:b_fullscreen];
+        return;
+    }
 
-        // fullscreen might be triggered twice (vout event)
-        // so ignore duplicate events here
-        if((b_fullscreen && !([o_current_window fullscreen] || [o_current_window inFullscreenTransition])) ||
-           (!b_fullscreen && [o_current_window fullscreen])) {
+    if (!videoWindow)
+        return;
 
+    [self updateKeyboardBacklightForFullscreen:b_fullscreen];
+
+    if (_playerController.fullscreen != b_fullscreen)
+        [_playerController fullscreenChanged:b_fullscreen];
+
+    if (b_fullscreen) {
+        if (_playerController.playerState != VLC_PLAYER_STATE_STOPPED && [_playerController activeVideoPlayback]) {
+            // Fullscreen can be triggered from outside the app (prevents nasty window layout).
+            [NSApp activateIgnoringOtherApps:YES];
             dispatch_async(dispatch_get_main_queue(), ^{
-                [o_current_window toggleFullScreen:self];
+                if (videoWindow.hasActiveVideo)
+                    [videoWindow enterFullscreenWithAnimation:b_animation];
             });
         }
     } else {
-        assert(o_current_window);
+        // leaving fullscreen is always allowed
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [videoWindow leaveFullscreenWithAnimation:YES];
+        });
+    }
+}
 
-        if (b_fullscreen) {
-            if (_playerController.playerState != VLC_PLAYER_STATE_STOPPED && [_playerController activeVideoPlayback]) {
-                // activate app, as method can also be triggered from outside the app (prevents nasty window layout)
-                [NSApp activateIgnoringOtherApps:YES];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [o_current_window enterFullscreenWithAnimation:b_animation];
-                });
+- (void)updateKeyboardBacklightForFullscreen:(BOOL)fullscreen
+{
+    if (var_InheritBool(getIntf(), "macosx-dim-keyboard"))
+        [_keyboardBacklight switchLightsAsync:!fullscreen];
+}
+
+- (void)updateKeyboardBacklightForNativeFullscreen
+{
+    BOOL fullscreen = VLCMain.sharedInstance.libraryWindow.isInNativeFullscreen;
+    if (!fullscreen) {
+        for (VLCVideoWindowCommon *videoWindow in _voutWindows.allValues) {
+            if (videoWindow.isInNativeFullscreen) {
+                fullscreen = YES;
+                break;
             }
-        } else {
-            // leaving fullscreen is always allowed
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [o_current_window leaveFullscreenWithAnimation:YES];
-            });
         }
+    }
+
+    if (fullscreen != _keyboardBacklightDimmedForNativeFullscreen) {
+        _keyboardBacklightDimmedForNativeFullscreen = fullscreen;
+        [self updateKeyboardBacklightForFullscreen:fullscreen];
     }
 }
 
@@ -704,6 +737,9 @@ static int WindowFloatOnTop(vlc_object_t *obj,
     if (var_InheritBool(getIntf(), "video-wallpaper"))
         return;
 
+    if (_statusLevelWindowCounter > 0)
+        i_level = NSStatusWindowLevel;
+
     _currentWindowLevel = i_level;
     if (i_level == NSNormalWindowLevel) {
         _currentStatusWindowLevel = NSFloatingWindowLevel;
@@ -711,8 +747,9 @@ static int WindowFloatOnTop(vlc_object_t *obj,
         _currentStatusWindowLevel = i_level + 1;
     }
 
-    VLCMain *main = VLCMain.sharedInstance;
-    [[main libraryWindow] setWindowLevel:i_level];
+    VLCLibraryWindow * const libraryWindow = VLCMain.sharedInstance.libraryWindow;
+    if (!libraryWindow.hasActiveVideo)
+        [libraryWindow setWindowLevel:i_level];
 
     [NSNotificationCenter.defaultCenter postNotificationName:VLCWindowShouldUpdateLevel object:self userInfo:@{VLCWindowLevelKey : @(_currentWindowLevel)}];
 }

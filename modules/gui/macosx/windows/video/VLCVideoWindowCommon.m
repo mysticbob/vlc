@@ -66,10 +66,15 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
 
     BOOL b_video_view_was_hidden;
 
-    NSRect _frameBeforeLionFullscreen;
-
     BOOL _preFullScreenVideoViewLibraryControlsDisplayed;
-    BOOL _wasFloatOnTopBeforeFullscreen;
+
+    BOOL _desiredNativeFullscreen;
+    BOOL _nativeFullscreenToggleQueued;
+    BOOL _awaitingNativeFullscreenTransition;
+    NSUInteger _nativeFullscreenFailureCount;
+    BOOL _exitingNativeFullscreenForPlaybackEnd;
+    BOOL _movableByWindowBackgroundBeforeFullscreen;
+    NSWindowCollectionBehavior _collectionBehaviorBeforeNativeFullscreen;
 }
 
 - (void)hasBecomeFullscreen;
@@ -135,14 +140,7 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
 
     [self mediaMetadataChanged:nil];
 
-    BOOL b_nativeFullscreenMode = var_InheritBool(getIntf(), "macosx-nativefullscreenmode");
-
-    if (b_nativeFullscreenMode) {
-        [self setCollectionBehavior: NSWindowCollectionBehaviorFullScreenPrimary];
-    } else {
-        // Disable native fullscreen entirely when non-native fullscreen mode is active
-        [self setCollectionBehavior: NSWindowCollectionBehaviorFullScreenNone];
-    }
+    [self applyCollectionBehaviorForFloatingOnTop:NO];
 }
 
 - (void)mediaMetadataChanged:(NSNotification *)aNotification
@@ -181,16 +179,73 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
 # pragma mark -
 # pragma mark Window level handling
 
+- (vout_thread_t *)voutThread
+{
+    return _videoViewController.voutView.voutThread;
+}
+
+- (BOOL)canSetWindowLevel
+{
+    return !var_InheritBool(getIntf(), "video-wallpaper") && self.level >= NSNormalWindowLevel;
+}
+
 - (void)setWindowLevel:(NSInteger)i_state
 {
-    if (var_InheritBool(getIntf(), "video-wallpaper") || [self level] < NSNormalWindowLevel)
+    if (self.fullscreen || _inFullscreenTransition || _awaitingNativeFullscreenTransition || !self.canSetWindowLevel)
         return;
 
-    if (!self.fullscreen && !_inFullscreenTransition)
-        [self setLevel: i_state];
-
-    // save it for restore if window is currently minimized or in fullscreen
+    [self setLevel:i_state];
+    // Save it for restore if the window is minimized.
     i_originalLevel = i_state;
+}
+
+- (void)applyCollectionBehaviorForFloatingOnTop:(BOOL)floating
+{
+    NSWindowCollectionBehavior behavior;
+    if (floating) {
+        // make sure float on top can join all spaces, including full-screen ones
+        behavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                   NSWindowCollectionBehaviorIgnoresCycle |
+                   NSWindowCollectionBehaviorTransient |
+                   NSWindowCollectionBehaviorFullScreenAuxiliary;
+        if (@available(macOS 13.0, *)) {
+            behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
+        }
+    } else if (var_InheritBool(getIntf(), "macosx-nativefullscreenmode")) {
+        behavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    } else {
+        // Disable native fullscreen entirely when non-native fullscreen mode is active
+        behavior = NSWindowCollectionBehaviorFullScreenNone;
+    }
+    self.collectionBehavior = behavior;
+}
+
+- (void)restoreWindowLevelAfterFullscreen
+{
+    VLCVideoOutputProvider * const provider = VLCMain.sharedInstance.voutProvider;
+    vout_thread_t * const p_vout = [self voutThread];
+    BOOL floating = NO;
+    if (p_vout) {
+        floating = _deferredFullscreenWindowLevel ?
+            _deferredFullscreenWindowLevel.integerValue == NSStatusWindowLevel :
+            var_GetBool(p_vout, "video-on-top");
+        vout_Release(p_vout);
+    }
+    _deferredFullscreenWindowLevel = nil;
+
+    if (floating && self.canSetWindowLevel) {
+        [provider setWindowLevel:NSStatusWindowLevel forVideoWindow:self];
+    } else {
+        [self applyCollectionBehaviorForFloatingOnTop:NO];
+        // The idle library window resumes following the other floating windows.
+        if (!self.hasActiveVideo && self == VLCMain.sharedInstance.libraryWindow &&
+            (i_originalLevel == NSNormalWindowLevel || i_originalLevel == NSStatusWindowLevel)) {
+            [provider updateWindowLevelForHelperWindows:NSNormalWindowLevel];
+        } else {
+            // With no float request, restore the prior non-floating level.
+            self.level = i_originalLevel == NSStatusWindowLevel ? NSNormalWindowLevel : i_originalLevel;
+        }
+    }
 }
 
 - (void)windowWillMiniaturize:(NSNotification *)notification
@@ -209,75 +264,128 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
 #pragma mark -
 #pragma mark Lion native fullscreen handling
 
--(NSArray*)customWindowsToEnterFullScreenForWindow:(NSWindow *)window
+- (void)synchronizeFullscreenState:(BOOL)fullscreen
 {
-    if (window == self) {
-        return [NSArray arrayWithObject:window];
+    vout_thread_t * const p_vout = [self voutThread];
+    if (p_vout) {
+        // The vout callback issues requests. Here we report the window's state.
+        var_Change(p_vout, "fullscreen", VLC_VAR_SETVALUE, (vlc_value_t){ .b_bool = fullscreen });
+        vout_Release(p_vout);
     }
-
-    return nil;
+    [_playerController fullscreenChanged:fullscreen];
 }
 
-- (NSArray*)customWindowsToExitFullScreenForWindow:(NSWindow*)window
+- (void)prepareForNativeFullscreenEntry
 {
-    if (window == self) {
-        return [NSArray arrayWithObject:window];
+    i_originalLevel = self.level;
+    _collectionBehaviorBeforeNativeFullscreen = self.collectionBehavior;
+    [self applyCollectionBehaviorForFloatingOnTop:NO];
+    self.level = NSNormalWindowLevel;
+}
+
+- (void)restoreAfterUnstartedNativeFullscreenEntry
+{
+    self.collectionBehavior = _collectionBehaviorBeforeNativeFullscreen;
+    self.level = i_originalLevel;
+}
+
+- (void)queueNativeFullscreenTransition
+{
+    if (_nativeFullscreenToggleQueued || _awaitingNativeFullscreenTransition || _inFullscreenTransition ||
+        _desiredNativeFullscreen == self.isInNativeFullscreen || _nativeFullscreenFailureCount >= 2)
+        return;
+
+    _nativeFullscreenToggleQueued = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_nativeFullscreenToggleQueued = NO;
+        if (self->_inFullscreenTransition || self->_nativeFullscreenFailureCount >= 2)
+            return;
+
+        const BOOL fullscreen = self->_desiredNativeFullscreen;
+        if (fullscreen == self.isInNativeFullscreen)
+            return;
+
+        // A detached window can stay open after its vout is removed for an end screen.
+        VLCMain * const main = VLCMain.sharedInstance;
+        if (!self.hasActiveVideo && self != main.libraryWindow &&
+            ![main.voutProvider.voutWindows.allValues containsObject:self])
+            return;
+
+        self->_awaitingNativeFullscreenTransition = YES;
+        if (fullscreen)
+            [self prepareForNativeFullscreenEntry];
+
+        [self toggleFullScreen:nil];
+
+        // The delegate consumes the pending attempt when AppKit starts or rejects it.
+        if (self->_awaitingNativeFullscreenTransition) {
+            self->_awaitingNativeFullscreenTransition = NO;
+            self->_exitingNativeFullscreenForPlaybackEnd = NO;
+            if (fullscreen)
+                [self restoreAfterUnstartedNativeFullscreenEntry];
+            const BOOL actualFullscreen = self.isInNativeFullscreen;
+            self->_desiredNativeFullscreen = actualFullscreen;
+            self.fullscreen = actualFullscreen;
+            [self synchronizeFullscreenState:actualFullscreen];
+            msg_Warn(getIntf(), "AppKit did not start the native fullscreen transition");
+        }
+    });
+}
+
+- (void)requestNativeFullscreen:(BOOL)fullscreen
+{
+    _exitingNativeFullscreenForPlaybackEnd = NO;
+    _desiredNativeFullscreen = fullscreen;
+    _nativeFullscreenFailureCount = 0;
+    if (fullscreen && !self.isInNativeFullscreen && !_inFullscreenTransition)
+        _windowShouldExitFullscreenWhenFinished = self.hasActiveVideo;
+    [self queueNativeFullscreenTransition];
+}
+
+- (void)requestNativeFullscreenExitForPlaybackEnd
+{
+    [self requestNativeFullscreen:NO];
+    _exitingNativeFullscreenForPlaybackEnd = self.isInNativeFullscreen || _inFullscreenTransition;
+}
+
+- (void)beginNativeFullscreenTransition:(BOOL)fullscreen
+{
+    // AppKit can start a transition itself, for example from the titlebar button.
+    if (!_awaitingNativeFullscreenTransition) {
+        _desiredNativeFullscreen = fullscreen;
+        _nativeFullscreenFailureCount = 0;
+        _exitingNativeFullscreenForPlaybackEnd = NO;
     }
-
-    return nil;
+    _awaitingNativeFullscreenTransition = NO;
+    _inFullscreenTransition = YES;
 }
 
-- (void)window:window startCustomAnimationToEnterFullScreenWithDuration:(NSTimeInterval)duration
+- (void)reconcileNativeFullscreenAfterFailure:(BOOL)failed
 {
-    [window setStyleMask:([window styleMask] | NSWindowStyleMaskFullScreen)];
-
-    NSScreen *screen = [window screen];
-    NSRect screenFrame = [screen frame];
-
-    [NSAnimationContext runAnimationRespectingPreferencesWithDuration:0.5 * duration
-                                                              changes:^(NSAnimationContext *__unused context) {
-        [[window animator] setFrame:screenFrame display:YES];
-    } completionHandler:nil];
-}
-
-- (void)window:window startCustomAnimationToExitFullScreenWithDuration:(NSTimeInterval)duration
-{
-    [window setStyleMask:([window styleMask] & ~NSWindowStyleMaskFullScreen)];
-    [[window animator] setFrame:_frameBeforeLionFullscreen display:YES animate:YES];
-
-    [NSAnimationContext runAnimationRespectingPreferencesWithDuration:0.5 * duration
-                                                              changes:^(NSAnimationContext *__unused context) {
-        [[window animator] setFrame:self->_frameBeforeLionFullscreen display:YES animate:YES];
-    } completionHandler:nil];
+    if (failed && _desiredNativeFullscreen != self.isInNativeFullscreen) {
+        // Try once more for this request. A new request resets the failure count.
+        _nativeFullscreenFailureCount++;
+    } else {
+        _nativeFullscreenFailureCount = 0;
+    }
+    if (failed && (_nativeFullscreenFailureCount == 0 || _nativeFullscreenFailureCount >= 2))
+        _exitingNativeFullscreenForPlaybackEnd = NO;
+    [self queueNativeFullscreenTransition];
 }
 
 - (void)windowWillEnterFullScreen:(NSNotification *)notification
 {
-    _windowShouldExitFullscreenWhenFinished = [_playerController activeVideoPlayback];
+    const BOOL prepared = _awaitingNativeFullscreenTransition;
+    [self beginNativeFullscreenTransition:YES];
+    if (!prepared)
+        [self prepareForNativeFullscreenEntry];
 
-    NSInteger i_currLevel = [self level];
-    // self.fullscreen and _inFullscreenTransition must not be true yet
-    [VLCMain.sharedInstance.voutProvider updateWindowLevelForHelperWindows: NSNormalWindowLevel];
-    [self setLevel:NSNormalWindowLevel];
-    i_originalLevel = i_currLevel;
+    _windowShouldExitFullscreenWhenFinished = self.hasActiveVideo;
+    [VLCMain.sharedInstance.voutProvider releaseStatusLevelForFullscreenTransition:self];
 
-    _inFullscreenTransition = YES;
-
-    _playerController.fullscreen = YES;
-
-    _frameBeforeLionFullscreen = [self frame];
-
-    if ([self hasActiveVideo]) {
-        vout_thread_t *p_vout = [_playerController videoOutputThreadForKeyWindow];
-        if (p_vout) {
-            _wasFloatOnTopBeforeFullscreen = var_GetBool(p_vout, "video-on-top");
-            var_SetBool(p_vout, "video-on-top", false);
-            var_SetBool(p_vout, "fullscreen", true);
-            vout_Release(p_vout);
-        }
-    }
-
-    [self setMovableByWindowBackground: NO];
+    _movableByWindowBackgroundBeforeFullscreen = self.movableByWindowBackground;
+    self.movableByWindowBackground = NO;
+    [self synchronizeFullscreenState:YES];
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification
@@ -287,7 +395,10 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
     [NSApp activateIgnoringOtherApps:YES];
 
     [self setFullscreen: YES];
+    _awaitingNativeFullscreenTransition = NO;
     _inFullscreenTransition = NO;
+    [VLCMain.sharedInstance.voutProvider updateKeyboardBacklightForNativeFullscreen];
+    [self synchronizeFullscreenState:YES];
 
     if ([self hasActiveVideo]) {
         NSNotificationCenter *notificationCenter = NSNotificationCenter.defaultCenter;
@@ -300,37 +411,69 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
         if ([view respondsToSelector:@selector(reshape)])
             [view reshape];
     }
+    [self reconcileNativeFullscreenAfterFailure:NO];
 }
 
 - (void)windowWillExitFullScreen:(NSNotification *)notification
 {
-    _inFullscreenTransition = YES;
+    [self beginNativeFullscreenTransition:NO];
     [self setFullscreen: NO];
+    // An exit on playback end preserves the player's preference for the next video.
+    if (!_exitingNativeFullscreenForPlaybackEnd || self.hasActiveVideo)
+        [self synchronizeFullscreenState:NO];
 
-    if ([self hasActiveVideo]) {
-        _playerController.fullscreen = NO;
-
-        vout_thread_t *p_vout = [_playerController videoOutputThreadForKeyWindow];
-        if (p_vout) {
-            var_SetBool(p_vout, "fullscreen", false);
-            if (_wasFloatOnTopBeforeFullscreen) {
-                var_SetBool(p_vout, "video-on-top", true);
-            }
-            vout_Release(p_vout);
-        }
-    }
-
-    [NSCursor setHiddenUntilMouseMoves: NO];
-
-    [self setMovableByWindowBackground: YES];
+    [NSCursor setHiddenUntilMouseMoves:NO];
+    self.movableByWindowBackground = _movableByWindowBackgroundBeforeFullscreen;
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification
 {
+    _awaitingNativeFullscreenTransition = NO;
+    _inFullscreenTransition = NO;
+    self.fullscreen = NO;
+    [VLCMain.sharedInstance.voutProvider updateKeyboardBacklightForNativeFullscreen];
+    [self restoreWindowLevelAfterFullscreen];
+    if (!_exitingNativeFullscreenForPlaybackEnd || self.hasActiveVideo)
+        [self synchronizeFullscreenState:NO];
+    _exitingNativeFullscreenForPlaybackEnd = NO;
+    [self reconcileNativeFullscreenAfterFailure:NO];
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window
+{
+    const BOOL transitionStarted = _inFullscreenTransition;
+    const BOOL entryPrepared = _awaitingNativeFullscreenTransition;
+    _awaitingNativeFullscreenTransition = NO;
     _inFullscreenTransition = NO;
 
-    [VLCMain.sharedInstance.voutProvider updateWindowLevelForHelperWindows: i_originalLevel];
-    [self setLevel:i_originalLevel];
+    const BOOL fullscreen = self.isInNativeFullscreen;
+    self.fullscreen = fullscreen;
+    if (!fullscreen) {
+        if (transitionStarted) {
+            self.movableByWindowBackground = _movableByWindowBackgroundBeforeFullscreen;
+            [self restoreWindowLevelAfterFullscreen];
+        } else if (entryPrepared) {
+            [self restoreAfterUnstartedNativeFullscreenEntry];
+        }
+    }
+    [self synchronizeFullscreenState:fullscreen];
+    [self reconcileNativeFullscreenAfterFailure:YES];
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window
+{
+    _awaitingNativeFullscreenTransition = NO;
+    _inFullscreenTransition = NO;
+
+    const BOOL fullscreen = self.isInNativeFullscreen;
+    self.fullscreen = fullscreen;
+    if (fullscreen) {
+        self.movableByWindowBackground = NO;
+    } else {
+        [self restoreWindowLevelAfterFullscreen];
+    }
+    [self synchronizeFullscreenState:fullscreen];
+    [self reconcileNativeFullscreenAfterFailure:YES];
 }
 
 #pragma mark -
@@ -360,15 +503,15 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
     if (blackout_other_displays)
         [screen blackoutOtherScreens];
 
-    /* Make sure we don't see the window flashes in float-on-top mode */
-    NSInteger i_currLevel = [self level];
-    // self.fullscreen must not be true yet
-    [VLCMain.sharedInstance.voutProvider updateWindowLevelForHelperWindows: NSNormalWindowLevel];
-    [self setLevel:NSNormalWindowLevel];
-    i_originalLevel = i_currLevel; // would be overwritten by previous call
-
     /* Only create the o_fullscreen_window if we are not in the middle of the zooming animation */
     if (!o_fullscreen_window) {
+        // Demote the window before animating and preserve its video-on-top preference.
+        i_originalLevel = self.level;
+        _inFullscreenTransition = YES;
+        [self applyCollectionBehaviorForFloatingOnTop:NO];
+        self.level = NSNormalWindowLevel;
+        [VLCMain.sharedInstance.voutProvider releaseStatusLevelForFullscreenTransition:self];
+
         /* We can't change the styleMask of an already created NSWindow, so we create another window, and do eye catching stuff */
 
         rect = [[_videoViewController.view superview] convertRect: [_videoViewController.view frame] toView: nil]; /* Convert to Window base coord */
@@ -484,8 +627,6 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
 
     [o_fullscreen_anim1 startAnimation];
     /* fullscreenAnimation will be unlocked when animation ends */
-
-    _inFullscreenTransition = YES;
 }
 
 - (void)hasBecomeFullscreen
@@ -503,19 +644,10 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
     if ([self isVisible])
         [self orderOut: self];
 
-    _inFullscreenTransition = NO;
-    
-    if ([self hasActiveVideo]) {
-        vout_thread_t *p_vout = [_playerController videoOutputThreadForKeyWindow];
-        if (p_vout) {
-            _wasFloatOnTopBeforeFullscreen = var_GetBool(p_vout, "video-on-top");
-            var_SetBool(p_vout, "video-on-top", false);
-            var_SetBool(p_vout, "fullscreen", true);
-            vout_Release(p_vout);
-        }
-    }
-
     [self setFullscreen:YES];
+    _inFullscreenTransition = NO;
+    if (self.hasActiveVideo)
+        [self synchronizeFullscreenState:YES];
 }
 
 - (void)leaveFullscreenWithAnimation:(BOOL)b_animation
@@ -614,8 +746,6 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
 
 - (void)hasEndedFullscreen
 {
-    _inFullscreenTransition = NO;
-
     /* This function is private and should be only triggered at the end of the fullscreen change animation */
     /* Make sure we don't see the _videoView disappearing of the screen during this operation */
     [NSAnimationContext beginGrouping];
@@ -637,21 +767,12 @@ NSString *VLCWindowShouldShowController = @"VLCWindowShouldShowController";
 
     o_fullscreen_window = nil;
 
-    [VLCMain.sharedInstance.voutProvider updateWindowLevelForHelperWindows: i_originalLevel];
-    [self setLevel:i_originalLevel];
-
     [self setAlphaValue: config_GetFloat("macosx-opaqueness")];
 
-    if ([self hasActiveVideo]) {
-        vout_thread_t *p_vout = [_playerController videoOutputThreadForKeyWindow];
-        if (p_vout) {
-            var_SetBool(p_vout, "fullscreen", false);
-            if (_wasFloatOnTopBeforeFullscreen) {
-                var_SetBool(p_vout, "video-on-top", true);
-            }
-            vout_Release(p_vout);
-        }
-    }
+    _inFullscreenTransition = NO;
+    [self restoreWindowLevelAfterFullscreen];
+    if (self.hasActiveVideo)
+        [self synchronizeFullscreenState:NO];
 }
 
 - (void)animationDidEnd:(NSAnimation*)animation

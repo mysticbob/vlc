@@ -22,6 +22,7 @@
  *****************************************************************************/
 
 #import <Cocoa/Cocoa.h>
+#import <vlc_vout.h>
 
 #import "windows/video/VLCWindow.h"
 
@@ -46,12 +47,20 @@ extern const CGFloat VLCVideoWindowCommonMinimalHeight;
 @property (readonly) BOOL windowShouldExitFullscreenWhenFinished;
 @property (readwrite, assign) NSRect previousSavedFrame;
 @property (readonly) VLCPlayerController *playerController;
+@property (nonatomic, strong) NSNumber *deferredFullscreenWindowLevel;
+@property (readonly) BOOL canSetWindowLevel;
 
 - (void)setup;
 
+/* Returns a held vout. The caller must release it with vout_Release(). */
+- (vout_thread_t *)voutThread;
 - (void)setWindowLevel:(NSInteger)i_state;
+- (void)applyCollectionBehaviorForFloatingOnTop:(BOOL)floating;
 
 /* fullscreen handling */
+- (void)requestNativeFullscreen:(BOOL)fullscreen;
+- (void)requestNativeFullscreenExitForPlaybackEnd;
+- (void)synchronizeFullscreenState:(BOOL)fullscreen;
 - (void)enterFullscreenWithAnimation:(BOOL)b_animation;
 - (void)leaveFullscreenWithAnimation:(BOOL)b_animation;
 
